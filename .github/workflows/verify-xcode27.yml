@@ -1,0 +1,86 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
+# either express or implied. See the License for the specific
+# language governing permissions and limitations under the License.
+
+name: Verify policy iterators on Xcode 27
+
+on:
+  push:
+    branches:
+      - verify/xcode-27-iterator-20261128
+
+permissions:
+  contents: read
+
+env:
+  FIX: cf6dcaf143d5ca832c0fff39adcc3ca27dd793ce
+  RC1: 0a834f912fc26e80b2489baaaa68d51de5a27494
+
+jobs:
+  xcode:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Identify Apple toolchain and tested source
+        run: |
+          set -euo pipefail
+          xcodebuild -version | tee "$RUNNER_TEMP/xcode-version.txt"
+          grep -Eq '^Xcode 27(\.|$)' "$RUNNER_TEMP/xcode-version.txt"
+          xcrun clang++ --version
+          cmake --version
+          git cat-file -e "$FIX^{commit}"
+          git diff --exit-code "$FIX" HEAD -- casbin include tests CMakeLists.txt cmake
+          git show -s --format='Verified source: %H %s' "$FIX"
+
+      - name: Compare the RC1 and fixed multiset constructors
+        run: |
+          set -euo pipefail
+          baseline="$RUNNER_TEMP/rc1"
+          header=include/casbin/model/policy_collection.hpp
+          mkdir -p "$baseline/$(dirname "$header")"
+          git fetch --no-tags --depth=1 https://github.com/apache/casbin-cpp.git "$RC1"
+          git show "FETCH_HEAD:$header" > "$baseline/$header"
+
+          probe=.github/scripts/xcode27-multiset-probe.cpp
+          if xcrun clang++ -std=c++17 -stdlib=libc++ -I "$baseline/include" \
+            -fsyntax-only "$probe" > "$RUNNER_TEMP/rc1-probe.txt" 2>&1; then
+            echo 'RC1 multiset probe compiled on this Xcode version.'
+          else
+            cat "$RUNNER_TEMP/rc1-probe.txt"
+            grep -Eq "invalid operands to binary expression|operator==" "$RUNNER_TEMP/rc1-probe.txt"
+            grep -q 'policy_collection.hpp\|multiset\|__tree' "$RUNNER_TEMP/rc1-probe.txt"
+            echo 'RC1 failed in the multiset probe with an iterator comparison diagnostic.'
+          fi
+
+          xcrun clang++ -std=c++17 -stdlib=libc++ -I include \
+            -include algorithm -include string -include vector \
+            "$probe" casbin/model/policy_collection.cpp -o "$RUNNER_TEMP/fixed-probe"
+          "$RUNNER_TEMP/fixed-probe"
+          echo 'Fixed multiset probe passed for both iterator and storage types.'
+
+      - name: Build and run the C++ test suite
+        run: |
+          set -euo pipefail
+          export CC="$(xcrun --find clang)"
+          export CXX="$(xcrun --find clang++)"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCASBIN_BUILD_BENCHMARK=OFF -DCASBIN_BUILD_PYTHON_BINDINGS=OFF
+          cmake --build build --config Release --target casbintest --parallel 3
+          ctest --test-dir build -C Release --output-on-failure --parallel 3
